@@ -22,7 +22,7 @@ The CI logic is maintained here only.
 ## Adding the CI to a plugin
 
 1. Copy `templates/ci.yml` to `.github/workflows/ci.yml` in the plugin repository.
-2. Replace `DigiDago` with the organisation name.
+2. Replace `Grimwaldun` with the organisation name.
 3. Open a PR to the plugin's DEV branch.
 4. Once the checks pass, make `ci / Result` and `security / Result` required
    on the `MOODLE_*_DEV` branches only. Do not require them on STABLE, `main`
@@ -129,7 +129,7 @@ reported line.
 
 ```yaml
 security:
-  uses: DigiDago/moodle-ci/.github/workflows/security.yml@main
+  uses: Grimwaldun/moodle-ci/.github/workflows/security.yml@main
   with:
     strict: true                      # Also fail on community rule ERRORs.
     exclude: "classes/vendor lib/js"  # Extra paths to skip.
@@ -167,7 +167,7 @@ CI of every plugin at once, so:
 1. Work on a branch and open a PR. The `Lint` checks must pass.
 2. Test the branch on one plugin before merging, by pointing its `ci.yml` to
    the branch (do not merge that change in the plugin):
-   `uses: DigiDago/moodle-ci/.github/workflows/plugin-ci.yml@my-branch`
+   `uses: Grimwaldun/moodle-ci/.github/workflows/plugin-ci.yml@my-branch`
 3. Add an entry under today's date in `CHANGELOG.md`.
 4. Merge. To undo a change, revert its commit on `main`.
 

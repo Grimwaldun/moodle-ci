@@ -1,5 +1,5 @@
 # Copy this file to .github/workflows/ci.yml in the plugin repository,
-# then replace DigiDago with the GitHub organisation name.
+# then replace Grimwaldun with the GitHub organisation name.
 name: CI
 
 # Development branches are named MOODLE_<version>_DEV, for example
@@ -33,10 +33,10 @@ jobs:
   # "@main" always runs the latest version of the shared workflows.
   ci:
     if: ${{ github.event_name != 'schedule' }}
-    uses: DigiDago/moodle-ci/.github/workflows/plugin-ci.yml@main
+    uses: Grimwaldun/moodle-ci/.github/workflows/plugin-ci.yml@main
 
   # Security checks. The weekly scan covers all release branches.
   security:
-    uses: DigiDago/moodle-ci/.github/workflows/security.yml@main
+    uses: Grimwaldun/moodle-ci/.github/workflows/security.yml@main
     with:
       all-branches: ${{ github.event_name == 'schedule' }}
