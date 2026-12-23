@@ -11,6 +11,11 @@
 # By default, the checks run on the commit that triggered the workflow. With
 # "all-branches: true" (weekly scan), they run on every branch matching
 # "branch-pattern" instead.
+#
+# Plugin repositories are public, and so are their workflow logs. Scheduled
+# scans therefore send the Semgrep and zizmor findings to the Security tab
+# (Code scanning), visible to maintainers only, and only print counts in the
+# logs. Callers must grant "security-events: write" and "actions: read".
 name: Security checks
 
 on:
@@ -86,6 +91,11 @@ jobs:
     needs: branches
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: read
+      # Upload to the Security tab (scheduled scans only).
+      security-events: write
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -96,6 +106,10 @@ jobs:
         with:
           ref: ${{ matrix.ref }}
           persist-credentials: false
+
+      - name: Resolve commit
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       # Moodle-specific rules. They are tested by tests/semgrep in the
       # moodle-ci repository: update the test cases with any change here.
@@ -435,6 +449,7 @@ jobs:
           printf '%s\n' "$MOODLE_RULES" > "$RUNNER_TEMP/rules/moodle.yaml"
 
       - name: Run Semgrep
+        id: semgrep
         env:
           EXTRA_EXCLUDE: ${{ inputs.exclude }}
           SEMGREP_ENABLE_VERSION_CHECK: "0"
@@ -452,14 +467,17 @@ jobs:
             --exclude='*.min.js' \
             "${EXCLUDES[@]}" \
             --json-output="$RUNNER_TEMP/semgrep.json" \
+            --sarif-output="$RUNNER_TEMP/semgrep.sarif" \
             .
+          echo "sarif=true" >> "$GITHUB_OUTPUT"
 
       # Turns findings into annotations on the PR, writes a summary, and fails
-      # on blocking findings only.
+      # on blocking findings only. Scheduled scans only print counts.
       - name: Report findings
         if: ${{ !cancelled() }}
         env:
           STRICT: ${{ inputs.strict }}
+          HIDE_DETAILS: ${{ inputs.all-branches }}
         run: |
           python3 - "$RUNNER_TEMP/semgrep.json" <<'PY'
           import json
@@ -473,6 +491,7 @@ jobs:
               return escape_data(value).replace(":", "%3A").replace(",", "%2C")
 
           strict = os.environ.get("STRICT") == "true"
+          hide_details = os.environ.get("HIDE_DETAILS") == "true"
           with open(sys.argv[1], encoding="utf-8") as handle:
               results = json.load(handle).get("results", [])
 
@@ -494,16 +513,22 @@ jobs:
               level = "error" if blocks else "notice" if severity == "INFO" else "warning"
               path = result["path"]
               line = result["start"]["line"]
-              print(
-                  f"::{level} file={escape_property(path)},line={line},"
-                  f"title={escape_property(rule)}::{escape_data(extra.get('message', ''))}"
-              )
+              if not hide_details:
+                  print(
+                      f"::{level} file={escape_property(path)},line={line},"
+                      f"title={escape_property(rule)}::{escape_data(extra.get('message', ''))}"
+                  )
               rows.append((level, rule, path, line))
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
               summary.write("## Semgrep\n\n")
               if not rows:
                   summary.write("No findings.\n")
+              elif hide_details:
+                  summary.write(
+                      f"{len(rows)} finding(s), {blocking} blocking. Details are in the "
+                      "Security tab (Code scanning), visible to maintainers only.\n"
+                  )
               else:
                   summary.write(f"{len(rows)} finding(s), {blocking} blocking.\n\n")
                   summary.write("| Level | Rule | File | Line |\n|---|---|---|---|\n")
@@ -514,6 +539,15 @@ jobs:
           print(f"{len(rows)} finding(s), {blocking} blocking.")
           sys.exit(1 if blocking else 0)
           PY
+
+      - name: Upload to the Security tab
+        if: ${{ !cancelled() && inputs.all-branches && steps.semgrep.outputs.sarif == 'true' }}
+        uses: github/codeql-action/upload-sarif@faf3e3d1797bc5b1e86869552ce4a683cbc8d678 # v4.39.7
+        with:
+          sarif_file: ${{ runner.temp }}/semgrep.sarif
+          category: semgrep
+          ref: refs/heads/${{ matrix.ref }}
+          sha: ${{ steps.commit.outputs.sha }}
 
   dependencies:
     name: Dependencies${{ matrix.ref && format(' - {0}', matrix.ref) || '' }}
@@ -548,6 +582,11 @@ jobs:
     needs: branches
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      # Upload to the Security tab (scheduled scans only).
+      security-events: write
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -559,16 +598,23 @@ jobs:
           ref: ${{ matrix.ref }}
           persist-credentials: false
 
+      - name: Resolve commit
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Audit workflows
+        id: zizmor
         env:
           OWNER: ${{ github.repository_owner }}
+          HIDE_DETAILS: ${{ inputs.all-branches }}
         run: |
           if [ ! -d .github/workflows ]; then
             echo "No workflows found, nothing to audit."
             exit 0
           fi
-          # Workflows from the same organisation (such as moodle-ci@v1) may be
-          # pinned by tag. Every other action must be pinned by commit SHA.
+          # Workflows from the same organisation (such as moodle-ci@main) may be
+          # pinned by branch or tag. Every other action must be pinned by
+          # commit SHA.
           cat > "$RUNNER_TEMP/zizmor.yml" <<YAML
           rules:
             unpinned-uses:
@@ -577,13 +623,32 @@ jobs:
                   "$OWNER/*": ref-pin
                   "*": hash-pin
           YAML
-          pipx run "zizmor==$ZIZMOR_VERSION" \
-            --offline \
-            --no-progress \
-            --format=github \
-            --min-severity=medium \
-            --config "$RUNNER_TEMP/zizmor.yml" \
-            .
+          ZIZMOR=(pipx run "zizmor==$ZIZMOR_VERSION" --offline --no-progress
+            --min-severity=medium --config "$RUNNER_TEMP/zizmor.yml")
+
+          if [[ "$HIDE_DETAILS" != "true" ]]; then
+            # Annotations on the PR files.
+            "${ZIZMOR[@]}" --format=github .
+            exit $?
+          fi
+
+          # Scheduled scan: findings go to the Security tab, counts to the log.
+          "${ZIZMOR[@]}" --format=sarif . > "$RUNNER_TEMP/zizmor.sarif"
+          echo "sarif=true" >> "$GITHUB_OUTPUT"
+          COUNT=$(jq '[.runs[].results[]] | length' "$RUNNER_TEMP/zizmor.sarif")
+          echo "$COUNT finding(s). Details are in the Security tab (Code scanning)."
+          echo "## zizmor" >> "$GITHUB_STEP_SUMMARY"
+          echo "$COUNT finding(s). Details are in the Security tab (Code scanning)." >> "$GITHUB_STEP_SUMMARY"
+          [[ "$COUNT" -eq 0 ]]
+
+      - name: Upload to the Security tab
+        if: ${{ !cancelled() && inputs.all-branches && steps.zizmor.outputs.sarif == 'true' }}
+        uses: github/codeql-action/upload-sarif@faf3e3d1797bc5b1e86869552ce4a683cbc8d678 # v4.39.7
+        with:
+          sarif_file: ${{ runner.temp }}/zizmor.sarif
+          category: zizmor
+          ref: refs/heads/${{ matrix.ref }}
+          sha: ${{ steps.commit.outputs.sha }}
 
   secrets:
     name: Secrets${{ matrix.ref && format(' - {0}', matrix.ref) || '' }}
@@ -605,9 +670,11 @@ jobs:
       # detectors are disabled: they flag hashes and language strings.
       # To ignore a false positive, add "pragma: allowlist secret" in a comment
       # on the same line.
+      # Scheduled scans only print counts: the logs are public.
       - name: Scan for secrets
         env:
           EXTRA_EXCLUDE: ${{ inputs.exclude }}
+          HIDE_DETAILS: ${{ inputs.all-branches }}
         run: |
           EXCLUDE_REGEX="(^|/)($(echo "$DEFAULT_EXCLUDE $EXTRA_EXCLUDE" | xargs | tr ' ' '|'))/"
           EXCLUDE_REGEX="${EXCLUDE_REGEX//./\\.}"
@@ -620,7 +687,10 @@ jobs:
 
           python3 - "$RUNNER_TEMP/secrets.json" <<'PY'
           import json
+          import os
           import sys
+
+          hide_details = os.environ.get("HIDE_DETAILS") == "true"
 
           def escape_property(value):
               return (value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
@@ -633,12 +703,16 @@ jobs:
           for path, findings in results.items():
               for finding in findings:
                   count += 1
+                  if hide_details:
+                      continue
                   print(
                       f"::error file={escape_property(path)},line={finding['line_number']},"
                       f"title=Possible secret::{finding['type']}. Remove it and revoke it."
                   )
 
           print(f"{count} possible secret(s) found.")
+          if count and hide_details:
+              print("Run detect-secrets locally on this branch to see where they are.")
           sys.exit(1 if count else 0)
           PY
 

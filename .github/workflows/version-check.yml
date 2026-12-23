@@ -1,0 +1,223 @@
+# Checks the plugin's version.php on pull requests.
+# Called by each plugin's ci.yml, it does not run on its own.
+#
+# On PRs to a DEV branch, errors fail the build:
+#   - version.php is missing, or has no $plugin->component or $plugin->version
+#   - $plugin->component differs from the target branch
+#   - $plugin->version is lower than on the target branch
+#   - $plugin->version is not increased while db/ changes
+#   - $plugin->requires needs a Moodle version newer than the target branch
+#
+# Warnings (shown on the PR):
+#   - $plugin->version is not increased while code changes
+#   - $plugin->requires allows a Moodle version older than the target branch
+#   - $plugin->supported does not include the target branch
+#   - $plugin->maturity is not MATURITY_STABLE, on a release PR
+#   - $plugin->release is missing, on a release PR
+#
+# On release PRs (to MOODLE_*_STABLE, main or master), every issue is a
+# warning: the check never blocks the merge.
+name: Version check
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Result
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Full history: the target branch is needed for the comparison.
+      - name: Check out plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check version.php
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          # First build number (X.Y.0) of each Moodle branch, from its
+          # version.php. Add each new Moodle version here.
+          MOODLE_VERSIONS: |
+            {
+              "405": 2024100700,
+              "500": 2025041400,
+              "501": 2025100600,
+              "502": 2026042000,
+              "503": 2026100500
+            }
+        run: |
+          # Reads a version.php file and prints $plugin as JSON.
+          cat > "$RUNNER_TEMP/read_version.php" <<'PHP'
+          <?php
+          define('MOODLE_INTERNAL', true);
+          define('MATURITY_ALPHA', 50);
+          define('MATURITY_BETA', 100);
+          define('MATURITY_RC', 150);
+          define('MATURITY_STABLE', 200);
+          define('ANY_VERSION', 'any');
+          $plugin = new stdClass();
+          include($argv[1]);
+          echo json_encode($plugin);
+          PHP
+
+          if [[ ! -f version.php ]]; then
+            if [[ "$BASE_REF" == *_DEV ]]; then
+              echo "::error file=version.php,title=Missing version.php::The plugin has no version.php."
+              exit 1
+            fi
+            echo "::warning file=version.php,title=Missing version.php::The plugin has no version.php."
+            exit 0
+          fi
+          if ! php "$RUNNER_TEMP/read_version.php" version.php > "$RUNNER_TEMP/head.json"; then
+            LEVEL=$([[ "$BASE_REF" == *_DEV ]] && echo error || echo warning)
+            echo "::$LEVEL file=version.php,title=version.php::version.php could not be read."
+            [[ "$LEVEL" == "warning" ]]
+            exit
+          fi
+
+          # The target branch may not have a version.php yet (new plugin).
+          if git show "origin/$BASE_REF:version.php" > "$RUNNER_TEMP/base_version.php" 2>/dev/null; then
+            php "$RUNNER_TEMP/read_version.php" "$RUNNER_TEMP/base_version.php" > "$RUNNER_TEMP/base.json"
+          else
+            echo "{}" > "$RUNNER_TEMP/base.json"
+          fi
+
+          # Files changed by the PR (HEAD is the PR merge commit).
+          git diff --name-only "origin/$BASE_REF" HEAD > "$RUNNER_TEMP/changed.txt"
+
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          temp = sys.argv[1]
+          base_ref = os.environ["BASE_REF"]
+          moodle_versions = {k: int(v) for k, v in json.loads(os.environ["MOODLE_VERSIONS"]).items()}
+          head = json.load(open(f"{temp}/head.json", encoding="utf-8"))
+          base = json.load(open(f"{temp}/base.json", encoding="utf-8")) or {}
+          changed = [line for line in open(f"{temp}/changed.txt", encoding="utf-8").read().splitlines() if line]
+
+          errors = []
+          warnings = []
+          release_pr = not base_ref.endswith("_DEV")
+
+          # Changes that do not need a new version.
+          def is_code(path):
+              return not (
+                  path.startswith((".github/", "tests/"))
+                  or path.endswith(".md")
+                  or os.path.basename(path) in (".gitignore", ".gitattributes")
+              )
+
+          db_changed = [p for p in changed if p.startswith("db/")]
+          code_changed = [p for p in changed if is_code(p) and p != "version.php"]
+
+          # --- Required fields ---
+          version = head.get("version")
+          if not head.get("component"):
+              errors.append("$plugin->component is missing.")
+          if version is None:
+              errors.append("$plugin->version is missing.")
+              version = 0
+          version = float(version)
+
+          # --- Comparison with the target branch ---
+          if base:
+              base_version = float(base.get("version", 0))
+              if base.get("component") and head.get("component") != base.get("component"):
+                  errors.append(
+                      f"$plugin->component changed from {base.get('component')} to {head.get('component')}."
+                  )
+              if version < base_version:
+                  errors.append(
+                      f"$plugin->version ({head.get('version')}) is lower than on {base_ref} "
+                      f"({base.get('version')})."
+                  )
+              elif version == base_version:
+                  if db_changed:
+                      errors.append(
+                          f"db/ changed ({', '.join(db_changed[:3])}) but $plugin->version was not "
+                          "increased: the upgrade will not run."
+                      )
+                  elif code_changed:
+                      message = (
+                          "The code changed but $plugin->version was not increased: sites will not "
+                          "upgrade and caches will not be purged."
+                      )
+                      warnings.append(message)
+
+          # --- Moodle version of the target branch ---
+          requires = head.get("requires")
+          match = re.match(r"^MOODLE_(\d{3}|\d{2}X)_(DEV|STABLE)$", base_ref)
+          if match and requires is not None:
+              branch = match.group(1)
+              requires = float(requires)
+              if branch.endswith("X"):
+                  candidates = sorted(v for k, v in moodle_versions.items() if k.startswith(branch[:2]))
+                  minimum, maximum = (candidates[0], None) if candidates else (None, None)
+              else:
+                  minimum = moodle_versions.get(branch)
+                  newer = sorted(v for k, v in moodle_versions.items() if int(k) > int(branch))
+                  maximum = newer[0] if newer else None
+              if minimum is None:
+                  warnings.append(f"Unknown Moodle branch {branch}: add it to MOODLE_VERSIONS in moodle-ci.")
+              else:
+                  if maximum is not None and requires >= maximum:
+                      errors.append(
+                          f"$plugin->requires ({requires:.0f}) needs a Moodle version newer than {base_ref}."
+                      )
+                  if requires < minimum:
+                      warnings.append(
+                          f"$plugin->requires ({requires:.0f}) allows Moodle versions older than {base_ref} "
+                          f"(first build {minimum}). Check that it is intended."
+                      )
+              supported = head.get("supported")
+              if isinstance(supported, list) and len(supported) == 2 and not branch.endswith("X"):
+                  if not int(supported[0]) <= int(branch) <= int(supported[1]):
+                      warnings.append(f"$plugin->supported {supported} does not include {branch}.")
+
+          # --- Release PRs ---
+          if release_pr:
+              if head.get("maturity") != 200:
+                  warnings.append("$plugin->maturity should be MATURITY_STABLE on a release branch.")
+              if not head.get("release"):
+                  warnings.append("$plugin->release is missing.")
+
+          # Release PRs are never blocked: every issue becomes a warning.
+          if release_pr:
+              warnings = errors + warnings
+              errors = []
+
+          # --- Report ---
+          def clean(value):
+              return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          for message in errors:
+              print(f"::error file=version.php,line=1,title=version.php::{clean(message)}")
+          for message in warnings:
+              print(f"::warning file=version.php,line=1,title=version.php::{clean(message)}")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## version.php\n\n")
+              summary.write(
+                  f"Version {head.get('version')} (target branch {base_ref}: "
+                  f"{base.get('version', 'none')}), {len(changed)} file(s) changed.\n\n"
+              )
+              for message in errors:
+                  summary.write(f"- :x: {message}\n")
+              for message in warnings:
+                  summary.write(f"- :warning: {message}\n")
+              if not errors and not warnings:
+                  summary.write("No issues.\n")
+
+          print(f"{len(errors)} error(s), {len(warnings)} warning(s).")
+          sys.exit(1 if errors else 0)
+          PY

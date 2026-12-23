@@ -9,38 +9,67 @@ The CI logic is maintained here only.
 
 | File | Purpose |
 |---|---|
-| `.github/workflows/plugin-ci.yml` | Reusable workflow: lint, code style, PHPUnit and Behat via `moodle-plugin-ci` |
+| `.github/workflows/plugin-ci.yml` | Reusable workflow: lint, code style, PHPUnit (with coverage) and Behat via `moodle-plugin-ci` |
 | `.github/workflows/security.yml` | Reusable workflow: code, dependencies, workflows and secrets security checks |
+| `.github/workflows/version-check.yml` | Reusable workflow: `version.php` checks on PRs |
+| `.github/workflows/release-check.yml` | Reusable workflow: checks on PRs to release branches |
 | `.github/workflows/lint.yml` | Checks this repository: workflows (actionlint, zizmor) and Semgrep rule tests |
 | `.github/dependabot.yml` | Weekly updates of the pinned actions |
 | `.github/CODEOWNERS` | Mandatory review by the CI maintainers |
 | `templates/ci.yml` | File to copy into each plugin |
 | `tests/semgrep/` | Test cases for the Moodle Semgrep rules |
 | `scripts/test-semgrep-rules.sh` | Runs the Semgrep rule tests |
-| `CHANGELOG.md` | Changes for each release |
+| `CHANGELOG.md` | Changes by merge date |
 
 ## Adding the CI to a plugin
 
-1. Copy `templates/ci.yml` to `.github/workflows/ci.yml` in the plugin repository.
+1. Copy `templates/ci.yml` to `.github/workflows/ci.yml` in the plugin
+   repository, on the default branch (`master` or `main`) and on every DEV
+   branch.
 2. Replace `Grimwaldun` with the organisation name.
 3. Open a PR to the plugin's DEV branch.
-4. Once the checks pass, make `ci / Result` and `security / Result` required
-   on the `MOODLE_*_DEV` branches only. Do not require them on STABLE, `main`
-   or `master`: the CI does not run there, so PRs would stay blocked.
+4. Once the checks have run at least once, protect the branches with
+   rulesets (kept outside this repository). The checks to require on
+   `MOODLE_*_DEV` branches are `ci / Result`, `security / Result` and
+   `version / Result`. Release branches must not require any check: the
+   `release` and `version` checks only show warnings there.
 
-The template runs on PRs to a development branch and on direct pushes to it.
+## When each check runs
+
 Development branches are named `MOODLE_<version>_DEV` (for example
-`MOODLE_405_DEV`, `MOODLE_50X_DEV`). PRs to `MOODLE_*_STABLE`, `main` or
-`master` do not run the CI: that code has already been checked on DEV.
+`MOODLE_405_DEV`, `MOODLE_50X_DEV`). Release branches are `MOODLE_*_STABLE`,
+`main` and `master`.
 
-- The security checks run on every DEV branch.
-- The tests only run when the DEV branch has a supported Moodle version (see
-  below). On other DEV branches, they are skipped and `ci / Result` passes.
+| Event | Checks |
+|---|---|
+| PR to a DEV branch | `ci`, `security`, `version` |
+| Push to a DEV branch | `ci`, `security` |
+| PR to a release branch | `release`, `version` |
+| Weekly run (Friday) | `ci` and `security` on every release branch |
+| Manual run (*Actions* tab, *Run workflow*) | `ci`, `security` on the chosen branch |
 
-Every Monday, the security checks also scan `main`, `master` and every
-`MOODLE_*_STABLE` branch, to catch newly published vulnerabilities. GitHub runs
-scheduled workflows from the repository's default branch only, so the template
-must be present on that branch. Remove the `schedule` trigger to disable it.
+The tests only run when the branch has a supported Moodle version (see below).
+On other branches, they are skipped and `ci / Result` passes.
+
+GitHub runs scheduled workflows and shows the *Run workflow* button from the
+repository's default branch only, so the template must be present on that
+branch.
+
+### Weekly run
+
+Moodle publishes weekly builds of its stable branches on Thursdays, and minor
+releases (every two months) with a weekly build in the days before. The weekly
+run starts every Friday at 04:17 UTC, so each release branch is tested against
+the latest Moodle code:
+
+- `ci`: full tests on `main`, `master` and every `MOODLE_*_STABLE` branch, each
+  with the Moodle versions of its branch. Branches without a supported version
+  are skipped.
+- `security`: security checks on the same branches. Semgrep and zizmor findings
+  go to the *Security* tab (*Code scanning*), visible to maintainers only: the
+  workflow logs of a public repository are public, so they only show counts.
+
+To change the day or time, edit the `cron` line of the plugin's `ci.yml`.
 
 ## Tests and code style (`plugin-ci.yml`)
 
@@ -49,13 +78,14 @@ pushed branch):
 
 | Branch | Tested versions |
 |---|---|
-| `MOODLE_503_DEV` | Moodle 5.3 |
+| `MOODLE_503_DEV`, `MOODLE_503_STABLE` | Moodle 5.3 |
 | `MOODLE_50X_DEV` | Every 5.x version in the list (currently 5.3 only) |
-| Other DEV branches (`MOODLE_405_DEV`, `MOODLE_40X_DEV`...) | None: tests skipped |
+| `main`, `master` | The whole list |
+| Other branches (`MOODLE_405_DEV`, `MOODLE_501_STABLE`...) | None: tests skipped |
 
 Combinations currently tested:
 
-| Moodle | PHP | Database | Static checks |
+| Moodle | PHP | Database | Static checks and coverage |
 |---|---|---|---|
 | 5.3 | 8.3 | PostgreSQL 17 | yes |
 | 5.3 | 8.4 | MariaDB 11 | no |
@@ -64,8 +94,33 @@ Static checks (lint, phpcs, phpdoc, validate, savepoints, mustache, grunt) run
 once per Moodle version. PHPUnit and Behat run on every combination, and only
 run the plugin's own tests.
 
-To add a Moodle version, edit the `SUPPORTED` list in `plugin-ci.yml`. The
-plugin's `ci.yml` already triggers on every DEV branch.
+- **Coverage**: PHPUnit measures code coverage (pcov) on the static checks
+  row. The percentage of lines and methods appears in the job summary. It is
+  informational and never fails the build.
+  A `phpunit.xml` kept in the plugin must list the files to measure in a
+  `<source>` section, or the coverage is skipped with a warning:
+
+  ```xml
+  <source>
+    <include>
+      <directory suffix=".php">.</directory>
+    </include>
+    <exclude>
+      <directory>tests</directory>
+      <directory>lang</directory>
+      <directory>vendor</directory>
+    </exclude>
+  </source>
+  ```
+- **Cache**: downloaded Composer and npm packages are cached for one week per
+  PHP / Moodle combination. Packages are still installed from the lock files.
+  Caches can be deleted in the plugin's *Actions* tab, *Caches*.
+
+### Adding a Moodle version
+
+1. Add the rows to the `SUPPORTED` list in `plugin-ci.yml`.
+2. Add the first build number of the version (`$version` of its `X.Y.0`
+   release, rounded down) to `MOODLE_VERSIONS` in `version-check.yml`.
 
 ### Plugin requirements
 
@@ -79,6 +134,42 @@ plugin's `ci.yml` already triggers on every DEV branch.
   `php admin/tool/phpunit/cli/util.php --buildcomponentconfigs`
 - **Code style**: `moodle-plugin-ci phpcbf` fixes most phpcs errors automatically.
 
+## version.php checks (`version-check.yml`)
+
+Runs on every PR and compares `version.php` with the target branch. Errors
+block DEV PRs only: on release PRs, every issue is a warning and the merge is
+always possible.
+
+| Check | DEV PR | Release PR |
+|---|---|---|
+| `component` and `version` are set, `component` unchanged | error | warning |
+| `version` is not lower than on the target branch | error | warning |
+| `version` increased when `db/` changes | error | warning |
+| `version` increased when other code changes | warning | warning |
+| `requires` not newer than the branch's Moodle version | error | warning |
+| `requires` not older than the branch's Moodle version | warning | warning |
+| `supported` includes the branch, if set | warning | warning |
+| `maturity` is `MATURITY_STABLE` | - | warning |
+| `release` is set | - | warning |
+
+Changes to `tests/`, `.github/`, Markdown files and git config files do not
+need a new version.
+
+## Release PRs (`release-check.yml`)
+
+The full CI does not run on PRs to release branches: their code has already
+been checked on a DEV branch. `release / Result` checks that:
+
+- the PR comes from a DEV branch of the same repository, not from a fork;
+- `MOODLE_503_STABLE` gets `MOODLE_503_DEV` or `MOODLE_50X_DEV`; `main` and
+  `master` accept any DEV branch;
+- `ci / Result` and `security / Result` passed on the PR's last commit, on the
+  DEV branch.
+
+It never blocks the merge: issues appear as warnings on the PR and in the job
+summary, and the check always passes. Read them before merging. If the DEV CI
+was still running when the PR was opened, re-run the check to refresh them.
+
 ## Security checks (`security.yml`)
 
 | Job | Tool | Fails the build on |
@@ -88,7 +179,9 @@ plugin's `ci.yml` already triggers on every DEV branch.
 | Workflows (zizmor) | zizmor | Medium or higher findings |
 | Secrets | detect-secrets | Any detected credential |
 
-Findings appear as annotations on the PR files and in the job summary.
+On PRs, findings appear as annotations on the PR files and in the job summary.
+On the weekly run, see [Weekly run](#weekly-run).
+
 `tests/`, `amd/build/`, `yui/build/`, `vendor/` and `node_modules/` are not
 scanned by Semgrep. Only the build and third-party folders are skipped by the
 secrets scan.
@@ -137,8 +230,12 @@ security:
     branch-pattern: "^(main|MOODLE_[0-9]{3}_STABLE)$"
 ```
 
-`all-branches` is set by the template for the weekly scan only. The default
-`branch-pattern` is `^(main|master|MOODLE_[0-9]{3}_STABLE)$`.
+`all-branches` is set by the template for the weekly run only. The default
+`branch-pattern` is `^(main|master|MOODLE_[0-9]{3}_STABLE)$`. The same two
+inputs exist in `plugin-ci.yml`.
+
+The caller must grant `security-events: write` and `actions: read` to the
+security job, as the template does.
 
 ### Changing the Moodle rules
 
@@ -172,13 +269,15 @@ CI of every plugin at once, so:
 4. Merge. To undo a change, revert its commit on `main`.
 
 For a change that requires an update in the plugins (a new required input, a
-renamed workflow), keep the old behaviour working until every plugin has been
-updated.
+renamed workflow, a new job in the template), keep the old behaviour working
+until every plugin has been updated.
 
 ## Repository settings
 
-- **Private repository**: *Settings → Actions → General → Access*, allow access
-  from repositories in the organisation.
+- **Visibility**: public. Public plugin repositories cannot call workflows from
+  a private repository.
 - **Branch `main`**: every merge applies to all plugins. Require a PR, a review
   from CODEOWNERS and the `actionlint and zizmor` and `Semgrep rules` checks,
   block force pushes, and do not allow administrators to bypass these rules.
+- **Fork PRs**: *Settings -> Actions -> General*, require approval for outside
+  collaborators.

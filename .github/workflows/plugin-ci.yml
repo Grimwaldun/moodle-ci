@@ -1,15 +1,30 @@
 # Shared CI for all Moodle plugins.
 # Called by each plugin's ci.yml, it does not run on its own.
+#
+# By default, tests run on the commit that triggered the workflow, for the
+# Moodle versions of its branch. With "all-branches: true" (weekly run), they
+# run on every branch matching "branch-pattern", each with its own versions.
 name: Moodle Plugin CI
 
 on:
   workflow_call:
+    inputs:
+      all-branches:
+        description: >-
+          Test every branch matching branch-pattern instead of the current
+          commit. Meant for scheduled runs.
+        type: boolean
+        default: false
+      branch-pattern:
+        description: Extended regex of the branches tested with all-branches.
+        type: string
+        default: "^(main|master|MOODLE_[0-9]{3}_STABLE)$"
 
 permissions:
   contents: read
 
 jobs:
-  # Selects the Moodle versions to test based on the target branch.
+  # Selects the branches and Moodle versions to test.
   setup:
     name: Resolve versions
     runs-on: ubuntu-24.04
@@ -23,33 +38,55 @@ jobs:
         env:
           # Target branch for a PR, current branch for a push.
           BRANCH: ${{ github.base_ref || github.ref_name }}
+          ALL_BRANCHES: ${{ inputs.all-branches }}
+          PATTERN: ${{ inputs.branch-pattern }}
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
           # The only place to edit when adding a Moodle version.
-          # Set "static": true on one row per version only (lint, style, grunt...).
+          # Set "static": true on one row per version only (lint, style, grunt,
+          # coverage...).
           SUPPORTED: |
             [
               {"moodle": "503", "php": "8.3", "database": "pgsql",   "static": true},
               {"moodle": "503", "php": "8.4", "database": "mariadb", "static": false}
             ]
         run: |
-          if [[ "$BRANCH" =~ ^MOODLE_([0-9]{3})_(STABLE|DEV)$ ]]; then
-            # MOODLE_503_STABLE, MOODLE_503_DEV: this version only.
-            FILTER="^${BASH_REMATCH[1]}$"
-          elif [[ "$BRANCH" =~ ^MOODLE_([0-9]{2})X_DEV$ ]]; then
-            # MOODLE_50X_DEV: every 50x version in the list.
-            FILTER="^${BASH_REMATCH[1]}[0-9]$"
+          # Prints the regex of the Moodle versions to test for a branch.
+          versions_for() {
+            if [[ "$1" =~ ^MOODLE_([0-9]{3})_(STABLE|DEV)$ ]]; then
+              # MOODLE_503_STABLE, MOODLE_503_DEV: this version only.
+              echo "^${BASH_REMATCH[1]}$"
+            elif [[ "$1" =~ ^MOODLE_([0-9]{2})X_DEV$ ]]; then
+              # MOODLE_50X_DEV: every 50x version in the list.
+              echo "^${BASH_REMATCH[1]}[0-9]$"
+            else
+              # main, master or any other branch: the whole list.
+              echo "."
+            fi
+          }
+
+          # An empty ref means the commit that triggered the workflow.
+          if [[ "$ALL_BRANCHES" == "true" ]]; then
+            mapfile -t REFS < <(gh api --paginate "repos/$REPOSITORY/branches" --jq '.[].name' \
+              | { grep -E "$PATTERN" || true; })
+            echo "Branches: ${REFS[*]:-none}"
           else
-            # Any other branch (not used by the template): the whole list.
-            FILTER="."
+            REFS=("")
+            echo "Branch: $BRANCH"
           fi
 
-          MATRIX=$(jq -c --arg f "$FILTER" \
-            '{include: map(select(.moodle | test($f)))}' <<< "$SUPPORTED")
+          ROWS="[]"
+          for REF in "${REFS[@]}"; do
+            FILTER=$(versions_for "${REF:-$BRANCH}")
+            ROWS=$(jq -c --arg f "$FILTER" --arg ref "$REF" --argjson rows "$ROWS" \
+              '$rows + [.[] | select(.moodle | test($f)) | . + {ref: $ref}]' <<< "$SUPPORTED")
+          done
+          MATRIX=$(jq -c '{include: .}' <<< "$ROWS")
 
-          echo "Branch: $BRANCH"
           if [[ "$(jq '.include | length' <<< "$MATRIX")" -eq 0 ]]; then
             # Older branches (for example MOODLE_501_STABLE) are not tested yet:
             # skip the tests instead of failing.
-            echo "::notice::No supported Moodle version for branch $BRANCH, tests skipped."
+            echo "::notice::No supported Moodle version for this branch, tests skipped."
             echo "has-versions=false" >> "$GITHUB_OUTPUT"
           else
             jq . <<< "$MATRIX"
@@ -58,7 +95,9 @@ jobs:
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
   test:
-    name: Moodle ${{ matrix.moodle }} / PHP ${{ matrix.php }} / ${{ matrix.database }}
+    name: >-
+      Moodle ${{ matrix.moodle }} / PHP ${{ matrix.php }} / ${{ matrix.database }}${{
+      matrix.ref && format(' - {0}', matrix.ref) || '' }}
     needs: setup
     if: ${{ needs.setup.outputs.has-versions == 'true' }}
     runs-on: ubuntu-24.04
@@ -96,15 +135,39 @@ jobs:
       - name: Check out plugin
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ matrix.ref }}
           path: plugin
           persist-credentials: false
 
+      # pcov is only loaded on the row that measures coverage: it slows tests down.
       - name: Set up PHP ${{ matrix.php }}
         uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           php-version: ${{ matrix.php }}
           ini-values: max_input_vars=5000, opcache.enable_cli=1, opcache.jit=disable
-          coverage: none
+          coverage: ${{ matrix.static && 'pcov' || 'none' }}
+
+      # Downloaded Composer and npm packages are cached for one week per
+      # PHP / Moodle combination. The cache only holds downloads: every package
+      # is still installed from the lock files.
+      - name: Resolve cache settings
+        id: cache
+        run: |
+          {
+            echo "composer=$(composer config --global cache-files-dir)"
+            echo "npm=$HOME/.npm"
+            echo "week=$(date -u +%G-%V)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cache Composer and npm downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.cache.outputs.composer }}
+            ${{ steps.cache.outputs.npm }}
+          key: deps-${{ runner.os }}-php${{ matrix.php }}-moodle${{ matrix.moodle }}-${{ steps.cache.outputs.week }}
+          restore-keys: |
+            deps-${{ runner.os }}-php${{ matrix.php }}-moodle${{ matrix.moodle }}-
 
       - name: Install moodle-plugin-ci
         run: |
@@ -162,8 +225,68 @@ jobs:
       # If the plugin has no PHPUnit or Behat tests, the command passes.
 
       - name: PHPUnit
+        id: phpunit
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: moodle-plugin-ci phpunit --fail-on-warning
+        env:
+          COVERAGE: ${{ matrix.static }}
+        run: |
+          # A phpunit.xml kept in the plugin must say which files to measure
+          # (<source> section). Without it, PHPUnit warns "No filter is
+          # configured" and --fail-on-warning fails the tests: skip the
+          # coverage instead.
+          if [[ "$COVERAGE" == "true" && -f plugin/phpunit.xml ]] && ! grep -q '<source' plugin/phpunit.xml; then
+            echo "::warning file=phpunit.xml,title=Coverage::phpunit.xml has no <source> section, so the coverage is not measured."
+            echo "coverage-skipped=no-source" >> "$GITHUB_OUTPUT"
+            COVERAGE=false
+          fi
+
+          if [[ "$COVERAGE" == "true" ]]; then
+            # Writes coverage.xml in the working directory.
+            moodle-plugin-ci phpunit --fail-on-warning --coverage-pcov --coverage-text --coverage-clover
+          else
+            moodle-plugin-ci phpunit --fail-on-warning
+          fi
+
+      # Informational: the coverage never fails the build.
+      - name: Coverage summary
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.static }}
+        env:
+          SKIPPED: ${{ steps.phpunit.outputs.coverage-skipped }}
+        run: |
+          python3 - coverage.xml <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## PHPUnit coverage\n\n")
+              if os.environ.get("SKIPPED") == "no-source":
+                  summary.write(
+                      "Not measured: the plugin's phpunit.xml has no `<source>` section "
+                      "listing the files to measure.\n"
+                  )
+                  print("Coverage not measured: no <source> section in phpunit.xml.")
+                  sys.exit(0)
+              if not os.path.exists(sys.argv[1]):
+                  summary.write("No coverage report: the plugin has no PHPUnit tests.\n")
+                  print("No coverage report.")
+                  sys.exit(0)
+
+              metrics = ET.parse(sys.argv[1]).getroot().find("project/metrics")
+              rows = []
+              for label, total, covered in (
+                  ("Lines", "statements", "coveredstatements"),
+                  ("Methods", "methods", "coveredmethods"),
+              ):
+                  total_value = int(metrics.get(total, 0))
+                  covered_value = int(metrics.get(covered, 0))
+                  percent = 100 * covered_value / total_value if total_value else 0
+                  rows.append(f"| {label} | {percent:.1f} % | {covered_value} / {total_value} |")
+                  print(f"{label}: {percent:.1f} % ({covered_value} / {total_value})")
+
+              summary.write("| | Coverage | Covered |\n|---|---|---|\n")
+              summary.write("\n".join(rows) + "\n")
+          PY
 
       - name: Behat
         id: behat
@@ -174,7 +297,7 @@ jobs:
         if: ${{ failure() && steps.behat.outcome == 'failure' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: behat-${{ matrix.moodle }}-${{ matrix.php }}-${{ matrix.database }}
+          name: behat-${{ matrix.ref || 'run' }}-${{ matrix.moodle }}-${{ matrix.php }}-${{ matrix.database }}
           path: ${{ github.workspace }}/moodledata/behat_dump
           retention-days: 7
           if-no-files-found: ignore

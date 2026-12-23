@@ -1,24 +1,36 @@
 # Copy this file to .github/workflows/ci.yml in the plugin repository,
 # then replace Grimwaldun with the GitHub organisation name.
+#
+# Development branches are named MOODLE_<version>_DEV, for example
+# MOODLE_405_DEV or MOODLE_50X_DEV. Release branches are MOODLE_*_STABLE,
+# main and master.
+#
+# | Event                     | Jobs                                   |
+# |---------------------------|----------------------------------------|
+# | PR to a DEV branch        | ci, security, version                  |
+# | Push to a DEV branch      | ci, security                           |
+# | PR to a release branch    | release, version                       |
+# | Weekly run                | ci, security on every release branch   |
+# | Manual run (any branch)   | ci, security                           |
 name: CI
 
-# Development branches are named MOODLE_<version>_DEV, for example
-# MOODLE_405_DEV or MOODLE_50X_DEV. Tests only run for supported Moodle
-# versions (see plugin-ci.yml): on other DEV branches they are skipped.
 on:
-  # PRs from a fork to a DEV branch.
   pull_request:
     branches:
       - "MOODLE_*_DEV"
-  # Direct pushes to a DEV branch.
+      - "MOODLE_*_STABLE"
+      - main
+      - master
   push:
     branches:
       - "MOODLE_*_DEV"
-  # Weekly security scan of main, master and every MOODLE_*_STABLE branch,
-  # to catch new vulnerabilities. Runs from the default branch's copy of
-  # this file. Remove these two lines to disable it.
+  # Every Friday: Moodle publishes its weekly builds on Thursdays.
+  # Tests and security checks run on main, master and every MOODLE_*_STABLE
+  # branch. Runs from the default branch's copy of this file.
   schedule:
-    - cron: "0 4 * * 1"
+    - cron: "17 4 * * 5"
+  # Manual run from the Actions tab, on the branch of your choice.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,14 +41,37 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Tests and code style. Skipped by the weekly scan.
-  # "@main" always runs the latest version of the shared workflows.
+  # Tests and code style. Tests only run for supported Moodle versions.
   ci:
-    if: ${{ github.event_name != 'schedule' }}
+    if: >-
+      ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      || endsWith(github.base_ref || github.ref_name, '_DEV') }}
     uses: Grimwaldun/moodle-ci/.github/workflows/plugin-ci.yml@main
+    with:
+      all-branches: ${{ github.event_name == 'schedule' }}
 
-  # Security checks. The weekly scan covers all release branches.
+  # Security checks. The weekly run sends its findings to the Security tab.
   security:
+    if: >-
+      ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      || endsWith(github.base_ref || github.ref_name, '_DEV') }}
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
     uses: Grimwaldun/moodle-ci/.github/workflows/security.yml@main
     with:
       all-branches: ${{ github.event_name == 'schedule' }}
+
+  # version.php checks, on every PR.
+  version:
+    if: ${{ github.event_name == 'pull_request' }}
+    uses: Grimwaldun/moodle-ci/.github/workflows/version-check.yml@main
+
+  # PRs to release branches: source branch and CI results on the DEV branch.
+  release:
+    if: ${{ github.event_name == 'pull_request' && !endsWith(github.base_ref, '_DEV') }}
+    permissions:
+      contents: read
+      checks: read
+    uses: Grimwaldun/moodle-ci/.github/workflows/release-check.yml@main
